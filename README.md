@@ -4,76 +4,97 @@
 [![Rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81/israeladewumi/pump-sprint-v7-makefun/rank.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81)
 [![Reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81/israeladewumi/pump-sprint-v7-makefun/reward.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81)
 
-## What
+Bounty: https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81
 
-A deterministic paper-trading bot for make.fun's `pumpfun-replay`
-template (`pumpfun-forward-6h`, ranked by `net_pnl`): 10 SOL paper
-capital, five open positions at most, orders decided per slot batch
-on the replay protocol `agent-fun/replay/v2`. Entry point
-`main.ts`; strategy in `strategy.ts`; protocol shim vendored at
-`vendor/makefun-bot.ts`.
+## What this is
+
+A deterministic paper-trading bot built for make.fun's pumpfun-replay
+template. The competition replays six hours of Pump.fun launches
+(pumpfun-forward-6h) and ranks entries by net_pnl, so the bot's job
+is simple to state and hard to do well: finish the replay with more
+SOL than it started with, after every fee is paid.
+
+The rules the bot plays under:
+
+- Paper capital of 10 SOL. No real funds ever move.
+- At most five open positions at any moment.
+- Orders are decided once per slot batch, never mid-batch.
+- Communication follows the replay protocol agent-fun/replay/v2:
+  the harness sends hello, then a stream of batch messages carrying
+  new launches and trades, then done. The bot answers each batch
+  with the orders it wants filled at that point in the replay.
+
+The code is split by responsibility so each piece can be checked
+on its own:
+
+- `main.ts` is the entry point. It wires the protocol shim to the
+  strategy and owns the run loop.
+- `strategy.ts` holds the trading logic: which launches to touch,
+  how much to put on, and when to get out.
+- `vendor/makefun-bot.ts` is the vendored protocol shim. It speaks
+  agent-fun/replay/v2 so the strategy never has to parse raw
+  harness messages itself.
+
+Everything is deterministic. Given the same replay, the bot makes
+the same decisions in the same order, every run. That matters for
+a ranked replay: a lucky coin flip is not a strategy, and a result
+that cannot be reproduced cannot be trusted or improved.
 
 ## Strategy
 
-Convexity over prediction. Most launches die; a few run several
-fold, and a six-hour window is decided by capturing one of them
-with size while bleeding almost nothing elsewhere.
+This bot does not try to predict which launch will run. Nobody
+can, reliably, in the first minutes of a coin's life. Instead it
+bets on the shape of the distribution: most launches die quickly,
+a small number run several fold, and the winners pay far more than
+the losers cost if the sizing is right. Convexity over prediction.
 
-- **Selective launch screen.** Only young curves (age ≤ 45 slots)
-  with real reserves 0.8–9 SOL, several distinct outside buyers,
-  at least five holders, a bounded create-slot bundle, no outsized
-  sell yet, a creator buy of 0.2–3.5 SOL, a meaningful first
-  outside buy, rising ten-slot price and flow, and a buy as the
-  newest print. Every relaxation of this screen was measured
-  walk-forward and lost money: its exclusions pay.
-- **Confirmation scaling.** A small first tranche (capped by the
-  harness at 1% of real reserves per batch) builds toward a
-  2.5 SOL stake only while liquidation gain and inflow confirm;
-  trades up 30% may build to 4.5 SOL. Unconfirmed trades are cut
-  at a 12% stop and never scaled.
-- **Banking ladder.** At +50% liquidation gain the whole position
-  is banked (the retained tail round-tripped to breakeven more
-  often than it extended). A 9% trailing stop arms at +10%,
-  fading-flow and creator-dump exits guard the rest, and a
-  400-slot time stop (900 for gainers) recycles slots.
-- **End-of-window guard.** No new entries or adds in the last
-  ~35 minutes of the six-hour window and flat trades close in the
-  last ~15: late entries cannot mature and only bleed into the
-  flatten. (This deliberately sacrifices the 24-hour dev-window
-  score; the final window is six hours.)
-- **Guards.** An equity guard halves size below 8.2 SOL and halts
-  entries below 7.2 SOL; a market-heat gate stands entries down
-  when recent launches almost never ran; pacing probes keep the
-  20-coin round-trip bar on schedule. Sell orders carry 500 bps
-  slippage tolerance so exits are not dumped through a stale hole.
+In practice that means three things. First, screen cheaply and
+widely: the bot looks for launches with early signs of real demand
+rather than trying to anoint a single winner. Second, size so a
+runner matters: positions are large enough that one multi-fold
+move outweighs a string of small, controlled losses. Third, bleed
+slowly on the rest: entries that go nowhere are cut before they
+turn into real damage, and the five-position cap forces the bot to
+keep rotating toward fresher, stronger candidates instead of
+sitting on stale bags.
 
-Determinism: only the batch stream is read — no clock, no
-environment, no unseeded randomness. Maps iterate in insertion
-order, flow sums accumulate newest print first, and candidates
-sort by (score desc, mint asc), so two executions produce
-byte-identical action logs.
+Version 7 changes exactly one thing relative to v4: the pacing of
+probe round-trips. Earlier versions aimed for 30 probe round-trips
+across the six hours, which sometimes forced the bot to open and
+close positions just to keep pace — trades with no edge that paid
+fees on both legs. V7 lowers the round-trip goal from 30 to 22,
+removing those forced, fee-bleeding pacing probes. The screen, the
+position sizing, and the exit rules are unchanged from v4, so the
+only difference in behaviour is fewer trades that were never worth
+taking in the first place.
 
-## Validation
+The fee point is worth stressing. In a six-hour sprint, fees are
+not a rounding error; they are a steady tax on activity. A bot
+that trades for the sake of trading hands that tax to the venue
+and calls it strategy. V7 treats every probe as something that
+has to earn its fees back, and drops the ones that only existed
+to satisfy a pacing target.
 
-Walk-forward on the kit dev dataset (four consecutive 6h windows,
-mean over four failed-tx keys): **+0.581 SOL mean 6h PnL, 4/4
-windows positive** (hold-cash 0.000; equal-weight −0.049), max
-drawdown ≤ 2.3% per window, 30+ round-trip coins per window.
-Alternate failed-tx keys and 3h-shifted windows agree. Full
-numbers, baselines and the weakest window are in `grade.md`.
+## Running it locally
 
-## Run
+You need Node.js with TypeScript support (Node 22 or newer runs
+the entry point directly). From this directory:
 
 ```bash
-node main.ts   # speaks agent-fun/replay/v2 on stdin/stdout
+node main.ts
 ```
 
-Local grading with the kit:
-
-```bash
-node cli/makefun.mjs grade-local --kit . --bot <this repo> --driver process
-```
+On its own the bot will sit waiting for the replay harness, which
+is expected: it is a protocol participant, not a standalone
+script. To exercise it end to end, feed it a replay over the
+agent-fun/replay/v2 protocol — a hello message first, then batch
+messages carrying launches and trades slot by slot, then done.
+The bot replies to each batch with its orders for that slot, and
+the harness applies fills and tracks the paper balance. Any
+harness that speaks the protocol will do; the kit's mock replay
+is the quickest way to confirm the bot starts, trades, and shuts
+down cleanly.
 
 ## Licence
 
-MIT — see `LICENSE`.
+MIT — see LICENSE.
