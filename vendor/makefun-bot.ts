@@ -405,6 +405,21 @@ const DECIMAL_U64 = /^(0|[1-9][0-9]{0,19})$/;
 const BASE58_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 /** 1-64 of [A-Za-z0-9_-], not starting with `_`: ids starting with `_` are the harness's closes. */
 const CLIENT_ID_SHAPE = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,63}$/;
+/** Slippage tolerance ceiling: 10_000 bps accepts any fill price. */
+const MAX_SLIPPAGE_BPS = 10_000;
+/** Assigned client ids are this prefix plus a run-wide counter: o1, o2, ... */
+const CLIENT_ID_PREFIX = 'o';
+/** Line framing bytes: lines end at 0x0a; one trailing 0x0d is dropped. */
+const NEWLINE_BYTE = 0x0a;
+const CARRIAGE_RETURN_BYTE = 0x0d;
+
+// Internal consistency guard. Every call site checks a property the
+// preceding code already guarantees, so a failure here means this file
+// was edited into inconsistency, never that the harness or the strategy
+// sent something unusual (those paths raise ProtocolError/OrderError).
+function invariant(condition: boolean, what: string): void {
+  if (!condition) throw new Error(`makefun-bot invariant violated: ${what}`);
+}
 
 // A curve record at zero reserves; the caller installs real reserves next.
 function blankCurve(mint: Pubkey, createdSlot: number | null, reservesSlot: number): Curve {
@@ -486,7 +501,9 @@ export class BotState {
   maxBuyLamports(mint: Pubkey): bigint {
     const curve = this.curves.get(mint);
     if (curve === undefined || curve.complete) return 0n;
-    return (curve.real_quote_reserves * BigInt(this.hello.caps.max_order_bps_of_real_reserve)) / BPS;
+    const cap = (curve.real_quote_reserves * BigInt(this.hello.caps.max_order_bps_of_real_reserve)) / BPS;
+    invariant(cap >= 0n, 'buy cap is never negative');
+    return cap;
   }
 
   /** Mints held plus mints with a buy pending: what counts against caps.max_open_positions. */
@@ -548,6 +565,7 @@ export class BotState {
       );
     }
     const validated = result.map((raw: unknown, index: number) => validateOrder(raw, `batch ${this.seq} order ${index}`));
+    invariant(validated.length === result.length && validated.length <= cap, 'validated order count within cap');
     // Reserve every explicit id in the reply before assigning any missing
     // one, so an assigned id can never collide with a later explicit id.
     const reserved = new Set<string>();
@@ -556,6 +574,8 @@ export class BotState {
     }
     return validated.map((order) => {
       const client_id = order.client_id ?? this.#mintId(reserved);
+      invariant(CLIENT_ID_SHAPE.test(client_id), `assigned client_id ${client_id} has the wire shape`);
+      invariant(BigInt(order.amount).toString() === order.amount, 'order amount is canonical decimal');
       reserved.add(client_id);
       return order.side === 'buy'
         ? { side: 'buy', client_id, mint: order.mint, quote_lamports: order.amount, max_slippage_bps: order.max_slippage_bps }
@@ -565,7 +585,9 @@ export class BotState {
 
   /** Record orders as sent on the current batch: they stay in `pending` until their fill arrives. */
   recordOrders(orders: readonly Order[]): void {
+    invariant(orders.length <= this.hello.caps.max_orders_per_batch, 'recorded orders within the per-batch cap');
     for (const order of orders) {
+      invariant(CLIENT_ID_SHAPE.test(order.client_id), `recorded client_id ${order.client_id} has the wire shape`);
       this.#spentIds.add(order.client_id);
       this.pending.set(order.client_id, { order, seq: this.seq, decided_slot: this.slot });
     }
@@ -575,7 +597,7 @@ export class BotState {
   // by the reply being built. The cursor only moves forward.
   #mintId(reserved: Set<string> | null): string {
     for (;;) {
-      const candidate = `o${this.#idCursor++}`;
+      const candidate = `${CLIENT_ID_PREFIX}${this.#idCursor++}`;
       if (!this.#spentIds.has(candidate) && (reserved === null || !reserved.has(candidate))) return candidate;
     }
   }
@@ -595,6 +617,7 @@ export class BotState {
     if (known !== undefined && mark.slot < known.reserves_slot) return; // stale mark
     const curve = known ?? this.#curveFor(mark.mint, null, mark.slot);
     installReserves(curve, mark.virtual_token_reserves, mark.virtual_quote_reserves, mark.real_token_reserves, mark.real_quote_reserves, mark.slot);
+    invariant(curve.reserves_slot === mark.slot, 'mark install stamps its slot');
   }
 
   #absorbEvent(event: ChainEvent): void {
@@ -631,11 +654,11 @@ export class BotState {
 // ------------------------------------------------------------------ order validation
 
 interface ValidatedOrder {
-  side: Side;
-  client_id: string | undefined;
-  mint: Pubkey;
-  amount: U64;
-  max_slippage_bps: number;
+  readonly side: Side;
+  readonly client_id: string | undefined;
+  readonly mint: Pubkey;
+  readonly amount: U64;
+  readonly max_slippage_bps: number;
 }
 
 const BUY_FIELDS = new Set(['side', 'client_id', 'mint', 'quote_lamports', 'max_slippage_bps']);
@@ -659,7 +682,7 @@ function validateOrder(value: unknown, where: string): ValidatedOrder {
   const amountField = raw.side === 'buy' ? 'quote_lamports' : 'token_amount';
   const amount = toU64(raw[amountField], `${where}: ${amountField}`);
   const bps = raw.max_slippage_bps;
-  if (typeof bps !== 'number' || !Number.isInteger(bps) || bps < 0 || bps > 10_000) {
+  if (typeof bps !== 'number' || !Number.isInteger(bps) || bps < 0 || bps > MAX_SLIPPAGE_BPS) {
     throw new OrderError(`${where}: max_slippage_bps must be an integer 0..10000, got ${describeValue(bps)}`);
   }
   let client_id: string | undefined;
@@ -728,7 +751,7 @@ export async function* readLines(
     pieces = [];
     buffered = 0;
     completed++;
-    if (bytes.byteLength > 0 && bytes[bytes.byteLength - 1] === 0x0d) {
+    if (bytes.byteLength > 0 && bytes[bytes.byteLength - 1] === CARRIAGE_RETURN_BYTE) {
       bytes = bytes.subarray(0, bytes.byteLength - 1);
     }
     try {
@@ -744,7 +767,7 @@ export async function* readLines(
     const bytes = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
     let cursor = 0;
     for (;;) {
-      const newline = bytes.indexOf(0x0a, cursor);
+      const newline = bytes.indexOf(NEWLINE_BYTE, cursor);
       if (newline === -1) break;
       const piece = bytes.subarray(cursor, newline);
       if (buffered + piece.byteLength > maxBytes) throw oversize(buffered + piece.byteLength);
