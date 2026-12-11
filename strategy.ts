@@ -1,4 +1,4 @@
-// Pump.fun 6h Paper Sprint — v7 strategy (v4 + probe-pacing cut).
+// Pump.fun 6h Paper Sprint strategy.
 //
 // Thesis: on a six-hour forward window the money is in convexity, not
 // prediction. Most launches die; a few run several-fold. So the bot
@@ -8,42 +8,19 @@
 // five position slots recycle into fresh launches. Losses stay small
 // because unconfirmed trades are cut fast and never scaled.
 //
-// v7 change over v4 (11 Dec 2026, swap-gate record in
-// pumpfree-gate-0105-dec11.md): round-trip pacing goal 30 -> 22.
-// The pacing probes exist only to satisfy the round-trip guardrail;
-// each costs fees and spread. Cutting the goal to 22 keeps a
-// two-coin margin over the 20-coin bar while removing ~8 forced
-// probes per window. Measured: WF +0.581 -> +0.587 (all four
-// windows improve), HO pooled +2.271 -> +2.307, fresh 2h-offset
-// 6h windows +0.262 -> +0.268, alternate fail keys +0.574 ->
-// +0.580. Every larger structural family tried the same day
-// (riding winners, sniping, dip/graduation lanes, scaled goals)
-// failed the gate; this pacing cut is the only survivor.
+// Structure of one batch decision:
+//   1. fold fills (round-trip bookkeeping) and events (per-coin
+//      launch/print records) into local state;
+//   2. exits: stop, trailing stop, fade/creator-dump cuts, hold
+//      limits, then the profit ladder (rung1 full bank, rung2 trim);
+//   3. pacing probes: sell yesterday's probe, maybe buy a new one;
+//   4. entries: screen young launches, buy first tranches strongest
+//      first, then confirmation adds / accumulation on open trades.
 //
-// v4 structural changes over the v3 shape, each measured walk-forward
-// before adoption (see grade.md):
-//   * end-of-window guard: no new entries or adds in the last ~35
-//     minutes of the six-hour window, and flat trades are closed in
-//     the last ~15 minutes — late entries cannot mature and only
-//     bleed fees and stop-outs into the flatten;
-//   * full first-rung bank: at +50% liquidation gain the whole
-//     position is banked instead of 70%, because the retained tail
-//     round-tripped to breakeven more often than it extended;
-//   * tighter sell slippage (500 bps): exits that would fill far
-//     through the decision price are refused and retried next batch
-//     rather than dumped into a two-slot-old hole.
-//
-// Measured and rejected on the same walk-forward protocol: velocity
-// trailing stops, flat-trade time stops, second-leg re-entries,
-// score-sized tranches, a marginal-coin probe tier, violent-launch
-// and graduation lanes, screen relaxations in every direction, and
-// wider stops/goals. The launch screen's exclusions pay; the money
-// is in banking confirmed winners cleanly and not bleeding late.
-//
-// Determinism: only the batch stream is read. Maps iterate in
-// insertion order, flow sums accumulate newest print first, and
-// candidates sort by (score desc, mint asc) before orders are
-// emitted, so two executions produce byte-identical action logs.
+// Determinism: only the batch stream is read. Flow sums accumulate
+// newest print first, candidates sort by (score desc, mint asc), and
+// maps iterate in insertion order, so two executions over the same
+// stream produce byte-identical action logs.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
@@ -237,6 +214,9 @@ interface Trade {
   tier2: boolean;
 }
 
+// Total stake a trade may accumulate toward: the base goal, boosted
+// once the trade is well in profit, shrunk for second legs, then
+// scaled by the equity/heat scale and any hot-tape multiplier.
 function goalFor(cfg: Params, gain: number, scale: number, secondLeg: boolean, heatMult = 1): number {
   let goal = gain >= cfg.boostAtGain ? cfg.stakeGoalSol * cfg.boostMultiple : cfg.stakeGoalSol;
   if (secondLeg) goal *= cfg.secondLegSizeFrac;
@@ -344,7 +324,9 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
     return hot / sampled >= 0.1 ? cfg.heatBoost : 1;
   }
 
-  // SOL the whole position would net if sold into this batch's marks.
+  // SOL the whole position would net if sold into this batch's marks:
+  // constant-product output against virtual reserves, capped at the
+  // real reserve, less the curve fee and the transaction fee.
   function liquidationSol(state: BotState, mint: Pubkey, batch: Batch): number {
     const held = state.positions.get(mint);
     const curve = state.curves.get(mint);
@@ -367,6 +349,9 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       const traded = new Set<Pubkey>();
       const dumpedNow = new Set<Pubkey>();
 
+      // Round-trip bookkeeping: a mint counts as a banked trip once
+      // a sell fill leaves it flat after at least 0.01 SOL of buys.
+      // Harness closes (client_id starting with '_') are ignored.
       for (const fill of batch.fills) {
         if (fill.status !== 'filled' || fill.client_id.startsWith('_')) continue;
         if (fill.side === 'buy') {
@@ -380,6 +365,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         }
       }
 
+      // Fold events into per-coin records.
       for (const event of batch.events) {
         if (event.block_time !== null) {
           if (firstEventTime === null) firstEventTime = event.block_time;
@@ -410,6 +396,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         }
       }
 
+      // Prints older than the retention window can no longer enter
+      // any trailing computation; drop them to bound memory.
       for (const mint of traded) {
         const rec = coins.get(mint)!;
         let stale = 0;
@@ -423,6 +411,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       const orderCap = state.hello.caps.max_orders_per_batch;
       const txFeeSol = Number(state.txFeeLamports()) / LAMPORTS_PER_SOL;
 
+      // Equity guard: halve size under the halve line, halt under
+      // the halt line; then let the heat gate scale further.
       let equity = Number(state.cash) / LAMPORTS_PER_SOL;
       for (const mint of state.positions.keys()) equity += Math.max(0, liquidationSol(state, mint, batch));
       let scale = equity < cfg.equityHaltSol ? 0 : equity < cfg.equityHalveSol ? 0.5 : 1;
@@ -671,6 +661,9 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       }
 
       // ---- pacing probes for the 20-coin round-trip bar ----
+      // The bar needs 20 distinct coins round-tripped; real trades
+      // bank most of them, probes top up the count on deep, liquid
+      // coins where a tiny buy/sell pair costs only fees.
       function pickProbe(): Pubkey | null {
         let best: Pubkey | null = null;
         let bestRq = 0;
