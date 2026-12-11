@@ -15,30 +15,102 @@
 //     onDone(state, done) {},       // optional, once, no reply follows
 //   });
 //
-// Contract in brief (the full contract is documented at the foot of
-// this file): one JSON object per line on stdin, at most
-// MAX_HARNESS_LINE_BYTES per line; exactly one reply line per batch on
-// stdout, echoing the batch seq, at most MAX_BOT_LINE_BYTES. State is
-// folded before onBatch runs, so the strategy always decides against
-// the account, positions, curve reserves and in-flight orders as of
-// the batch it is answering. Amounts may be bigint, decimal string or
-// safe integer; they leave as decimal strings, and a missing client_id
-// is assigned here. Anything the harness would call a protocol
-// violation (bad mint, amount, bps or client_id, an id starting with
-// `_`, an unknown key, an over-long reply, more orders than the
-// per-batch cap) raises OrderError locally instead of failing in
-// grading. Market refusals are not errors: they return as fills with
-// status "rejected" and a reason.
+// ------------------------------------------------------------------
+// Protocol contract (agent-fun/replay/v2), as implemented below
+// ------------------------------------------------------------------
 //
-// Two sizing facts the strategy relies on: buys on one mint in one
-// reply share a single size cap (state.maxBuyLamports), and fills on
-// one mint in one slot move the reserves for each other, so splitting
-// an order never beats sending it whole.
+// Framing. The harness speaks newline-delimited JSON on stdin. Each
+// line is one message, at most MAX_HARNESS_LINE_BYTES of UTF-8 (the
+// newline itself not counted); a single trailing carriage return is
+// tolerated and dropped, and a final line without its newline is
+// still delivered. Blank lines carry no meaning and are skipped. The
+// bot answers on stdout, replies only, one line per batch, each at
+// most MAX_BOT_LINE_BYTES. Diagnostics never go to stdout; use
+// stderr (console.error) so the reply stream stays machine-clean.
 //
-// stdout is replies only; diagnostics belong on stderr. Every entry
-// is executed twice and the two action logs must match byte for byte,
-// so this file reads no clock, no environment and no randomness, and
-// every iteration follows insertion order.
+// Message sequence. Exactly one hello opens the run: it names the
+// protocol, the run seed, the coin universe, the starting capital,
+// the caps (open positions, per-mint buy share of real reserves,
+// orders per batch), the fill latency in slots and the fee schedule.
+// Batches follow, each carrying a seq, a slot, that slot's chain
+// events in chain order, marks for held or pending mints, the fills
+// that resolved since the previous batch, and the account after those
+// fills. A done message closes the run with the flattened final
+// account; no reply follows it. A second hello, a batch or done
+// before hello, an unknown message type, malformed JSON, an
+// over-long line, invalid UTF-8, or input ending before done are all
+// ProtocolErrors: the harness broke the contract, and the run stops.
+//
+// Batch handling. Before the strategy is consulted, the batch is
+// shape-checked (safe-integer seq and slot, array events/marks/fills,
+// an account with a positions array) and folded into BotState in a
+// fixed order: pending orders named by fills are cleared; the
+// account replaces cash and positions (zero-token positions drop
+// out, the rest keep account order); marks refresh reserves unless
+// they are older than what the curve already holds; then events
+// apply in chain order. A CreateEvent installs a fresh curve at its
+// initial reserves with real quote at zero and the trade count
+// reset. A TradeEvent overwrites the curve's reserves with its
+// post-trade values and increments the trade count. A CompleteEvent
+// marks the curve complete, after which buys on it can only be
+// rejected. Curves are kept in first-seen order, so iteration over
+// state.curves is stable across runs. Only after this fold does
+// onBatch run, which is what makes decision-time reads (reserves,
+// cash, pending mints) mean "as of this batch".
+//
+// Orders and replies. onBatch returns order inputs: buys name a SOL
+// amount to spend (curve fees included), sells name a token amount,
+// both carry max_slippage_bps (0..10000) and optionally a client_id.
+// Amounts may be bigint, a canonical decimal string or a safe
+// integer; they are normalised to decimal strings on the wire. The
+// shim validates every order before anything is sent: side must be
+// buy or sell, no unknown keys, the mint must be a base58 address,
+// the amount a u64, the slippage an integer in range, and a supplied
+// client_id 1-64 characters of [A-Za-z0-9_-] not starting with `_`
+// (ids starting with `_` belong to the harness's own closes:
+// _complete_, _flatten_, _writeoff_). More orders than
+// caps.max_orders_per_batch, or a serialised reply over
+// MAX_BOT_LINE_BYTES, likewise raise OrderError here rather than
+// failing the graded run. Missing client_ids are assigned o1, o2,
+// ... from a counter that never reuses an id within the run and
+// never collides with an explicit id elsewhere in the same reply.
+// The reply echoes the batch seq and serialises order keys in the
+// fixed order side, client_id, mint, amount, max_slippage_bps.
+// Orders are recorded as pending before the reply is written, and
+// stay pending until a later batch's fills resolve them.
+//
+// Accounting the strategy sizes against. state.cash is the account
+// cash after the latest fills; pending orders are not deducted from
+// it. freeCashLamports() subtracts, per pending order, one
+// transaction fee (base plus priority, charged filled or not) and,
+// for buys, the full buy amount. maxBuyLamports(mint) is the shared
+// cap on this batch's buys on one mint: the mint's real quote
+// reserves times caps.max_order_bps_of_real_reserve over 10000,
+// integer-divided, and zero for unknown or complete curves.
+// committedPositionCount() counts held mints plus mints with a buy
+// pending, which is what caps.max_open_positions limits. Two market
+// facts follow from the harness rules and shape the strategy: buys
+// on one mint in one reply share that single cap, and the bot's own
+// fills on one mint in one slot move the reserves for each other,
+// so splitting an order never earns a better price than sending it
+// whole. Market refusals (caps, cash, slippage, completed curves)
+// are ordinary outcomes, not shim errors: they return in fills with
+// status "rejected" and a reason, or "failed" when the transaction
+// fee was paid but nothing traded.
+//
+// Determinism. Every entry is executed twice and the two action
+// logs must match byte for byte. This file therefore reads no
+// clock, no environment and no randomness; money arithmetic is
+// bigint throughout; and every iteration follows insertion order
+// (positions in account order, curves first-seen, pending in send
+// order, orders in reply order). A strategy that needs randomness
+// seeds it from state.hello.seed, the one sanctioned source.
+//
+// Errors. ProtocolError means the harness sent something this shim
+// cannot follow. OrderError means the strategy returned something
+// the harness would treat as a protocol violation. Either one
+// rejects runBot's promise; left unhandled it ends the process with
+// exit code 1, which is the correct loud failure for both cases.
 
 export const PROTOCOL = 'agent-fun/replay/v2';
 /** Longest harness line (hello/batch/done), UTF-8 bytes excluding the newline: 1 MiB. */
