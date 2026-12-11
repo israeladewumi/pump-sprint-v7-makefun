@@ -180,6 +180,34 @@ const LAMPORTS_PER_SOL = 1e9;
 const CURVE_FEE_RATE = 0.0125;
 const PRINT_RETENTION_SLOTS = 340;
 
+// Round-trip pacing constants. The guardrail bar is 20 distinct
+// coins; probes only top the count up on deep coins where a tiny
+// buy/sell pair costs little more than the two transaction fees.
+const PACING = {
+  // A mint banks as a round trip once a sell leaves it flat after
+  // at least this much bought volume (excludes dust fills).
+  tripBankMinBuySol: 0.01,
+  // Probes only run on curves at least this deep, so the probe's
+  // own price impact stays negligible.
+  probeMinRealQuoteSol: 15,
+  probeBuySlippageBps: 1000,
+  // Probe sells accept any fill: the point is closing the trip,
+  // not the price of a 0.012 SOL position.
+  probeSellSlippageBps: 10_000,
+} as const;
+
+// Fail fast on parameter combinations that cannot describe a sane
+// run, instead of silently trading a broken configuration.
+function assertParams(cfg: Params): void {
+  if (!Number.isInteger(cfg.roundTripGoal) || cfg.roundTripGoal < 1) throw new Error('roundTripGoal must be a positive integer');
+  if (!(cfg.paceHorizonSecs > 0)) throw new Error('paceHorizonSecs must be positive');
+  if (!(cfg.probeBuySol > 0)) throw new Error('probeBuySol must be positive');
+  if (!(cfg.maxExposureSol > 0)) throw new Error('maxExposureSol must be positive');
+  if (!(cfg.stopLossFrac > 0)) throw new Error('stopLossFrac must be positive');
+  if (!(cfg.rung1Gain < cfg.rung2Gain)) throw new Error('rung1Gain must sit below rung2Gain');
+  if (!(cfg.equityHaltSol < cfg.equityHalveSol)) throw new Error('equityHaltSol must sit below equityHalveSol');
+}
+
 interface PrintRec { slot: number; buy: boolean; sol: number; wallet: string; px: number }
 
 interface CoinRec {
@@ -224,6 +252,7 @@ function goalFor(cfg: Params, gain: number, scale: number, secondLeg: boolean, h
 }
 
 export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
+  assertParams(cfg);
   const coins = new Map<Pubkey, CoinRec>();
   const trades = new Map<Pubkey, Trade>();
   const probes = new Set<Pubkey>();
@@ -359,7 +388,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           continue;
         }
         const spent = tripBuySol.get(fill.mint) ?? 0;
-        if (spent >= 0.01 && !state.positions.has(fill.mint)) {
+        if (spent >= PACING.tripBankMinBuySol && !state.positions.has(fill.mint)) {
           bankedTrips.add(fill.mint);
           tripBuySol.delete(fill.mint);
         }
@@ -503,7 +532,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         }
         if (curve === undefined || curve.complete || pendingMints.has(mint)) continue;
         if (orders.length >= orderCap) break;
-        orders.push({ side: 'sell', mint, token_amount: held.token_amount, max_slippage_bps: 10_000 });
+        orders.push({ side: 'sell', mint, token_amount: held.token_amount, max_slippage_bps: PACING.probeSellSlippageBps });
       }
 
       // ---- entry screens ----
@@ -673,7 +702,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           const curve = state.curves.get(mint);
           if (curve === undefined || curve.complete) continue;
           const rq = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
-          if (rq < 15) continue;
+          if (rq < PACING.probeMinRealQuoteSol) continue;
           if (rq > bestRq) { bestRq = rq; best = mint; }
         }
         return best;
@@ -689,12 +718,17 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
             orders.push({
               side: 'buy', mint: best,
               quote_lamports: BigInt(Math.floor(cfg.probeBuySol * LAMPORTS_PER_SOL)),
-              max_slippage_bps: 1000,
+              max_slippage_bps: PACING.probeBuySlippageBps,
             });
             probes.add(best);
           }
         }
       }
+      // Invariant: every push above is guarded by the per-batch cap,
+      // so this can only trip if a future edit breaks a guard. The
+      // shim would reject an over-cap reply anyway; failing here
+      // keeps the mistake local and loud.
+      if (orders.length > orderCap) throw new Error(`order cap invariant violated: ${orders.length} > ${orderCap}`);
       return orders;
     },
   };
