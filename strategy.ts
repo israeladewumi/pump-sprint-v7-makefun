@@ -8,6 +8,45 @@
 // five position slots recycle into fresh launches. Losses stay small
 // because unconfirmed trades are cut fast and never scaled.
 //
+// Why the pacing goal is 22, not 30 (the v7 change over v4,
+// 11 Dec 2026; swap-gate record pumpfree-gate-0105-dec11.md):
+// probes exist only to satisfy the 20-coin round-trip guardrail,
+// and every probe pays two transaction fees plus curve spread on
+// money that was never a trade idea. A goal of 30 forced roughly
+// eight more probes per window than the bar needs. Cutting to 22
+// keeps a two-coin margin over the bar (real trades bank trips
+// unevenly across the window, so aiming exactly at 20 risks a
+// late shortfall with no slots left to fix it) while removing
+// those forced round trips. Measured on the walk-forward
+// protocol: WF +0.581 -> +0.587 SOL with all four windows
+// improving, held-out pooled +2.271 -> +2.307, fresh 2h-offset
+// 6h windows +0.262 -> +0.268, alternate fail keys +0.574 ->
+// +0.580. It is the only change that survived the gate that day:
+// riding winners longer, sniping, dip and graduation lanes, and
+// scaled goals all failed on dev or held-out sets.
+//
+// v4 structural changes under this shape, each measured
+// walk-forward before adoption (see grade.md):
+//   * end-of-window guard: no new entries or adds in the last
+//     ~35 minutes, flat trades closed in the last ~15 — late
+//     entries cannot mature and only bleed fees into the flatten;
+//   * full first-rung bank: at +50% the whole position is banked
+//     instead of 70%, because the retained tail round-tripped to
+//     breakeven more often than it extended;
+//   * tighter sell slippage (500 bps): exits that would fill far
+//     through the decision price are refused and retried next
+//     batch rather than dumped into a two-slot-old hole.
+//
+// Measured and rejected on the same protocol: velocity trailing
+// stops, flat-trade time stops, second-leg re-entries,
+// score-sized tranches, a marginal-coin probe tier, violent-
+// launch and graduation lanes, screen relaxations in every
+// direction, and wider stops/goals. The launch screen's
+// exclusions pay; the money is in banking confirmed winners
+// cleanly and not bleeding late. The disabled parameter families
+// for several of those experiments remain in Params so sweeps
+// can re-test them without code changes.
+//
 // Structure of one batch decision:
 //   1. fold fills (round-trip bookkeeping) and events (per-coin
 //      launch/print records) into local state;
